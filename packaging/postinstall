@@ -1,0 +1,68 @@
+#!/bin/bash
+set -euo pipefail
+
+CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+if [ -z "$CONSOLE_USER" ] || [ "$CONSOLE_USER" = "root" ] || [ "$CONSOLE_USER" = "loginwindow" ]; then
+  exit 0
+fi
+
+CONSOLE_UID="$(id -u "$CONSOLE_USER")"
+CONSOLE_HOME="$(dscl . -read "/Users/${CONSOLE_USER}" NFSHomeDirectory | awk '{print $2}')"
+LAUNCH_AGENT_LABEL="io.github.savo2610.uni-vpn-menu"
+LAUNCH_AGENT_DIR="${CONSOLE_HOME}/Library/LaunchAgents"
+LAUNCH_AGENT_PLIST="${LAUNCH_AGENT_DIR}/${LAUNCH_AGENT_LABEL}.plist"
+
+# Ensure CLI permissions
+chown root:wheel /usr/local/bin/uni-vpn
+chmod 755 /usr/local/bin/uni-vpn
+
+# Configure tightly scoped sudoers rule for console user
+TMP_SUDOERS="$(mktemp)"
+printf '%s ALL=(root) NOPASSWD: /usr/local/bin/uni-vpn\n' "$CONSOLE_USER" > "$TMP_SUDOERS"
+chmod 440 "$TMP_SUDOERS"
+chown root:wheel "$TMP_SUDOERS"
+if /usr/sbin/visudo -cf "$TMP_SUDOERS" >/dev/null 2>&1; then
+  mv "$TMP_SUDOERS" /etc/sudoers.d/uni-vpn
+else
+  rm -f "$TMP_SUDOERS"
+fi
+
+# Install openconnect automatically if Homebrew is present and openconnect is missing
+if ! [ -x /opt/homebrew/bin/openconnect ] && ! [ -x /usr/local/bin/openconnect ]; then
+  for brew_bin in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    if [ -x "$brew_bin" ]; then
+      su - "$CONSOLE_USER" -c "HOMEBREW_NO_AUTO_UPDATE=1 '$brew_bin' install openconnect" >/dev/null 2>&1 || true
+      break
+    fi
+  done
+fi
+
+# Configure LaunchAgent for menu bar app autostart (VPN stays disconnected on boot)
+mkdir -p "$LAUNCH_AGENT_DIR"
+cat > "$LAUNCH_AGENT_PLIST" << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.github.savo2610.uni-vpn-menu</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/Uni-VPN.app/Contents/MacOS/UniVPN</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+EOF
+chown "$CONSOLE_USER":staff "$LAUNCH_AGENT_DIR" "$LAUNCH_AGENT_PLIST"
+chmod 644 "$LAUNCH_AGENT_PLIST"
+
+# Start/reload menu bar app in user GUI session
+launchctl bootout "gui/${CONSOLE_UID}/${LAUNCH_AGENT_LABEL}" 2>/dev/null || true
+launchctl bootstrap "gui/${CONSOLE_UID}" "$LAUNCH_AGENT_PLIST" 2>/dev/null || \
+  su - "$CONSOLE_USER" -c "open -a /Applications/Uni-VPN.app" 2>/dev/null || true
+
+exit 0

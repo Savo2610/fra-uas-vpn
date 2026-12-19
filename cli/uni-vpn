@@ -1,0 +1,366 @@
+#!/bin/bash
+set -u
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+SELF="/usr/local/bin/uni-vpn"
+CONFIG_DIR="/etc/uni-vpn"
+USER_FILE="$CONFIG_DIR/user"
+URL_FILE="$CONFIG_DIR/url"
+PASS_FILE="$CONFIG_DIR/password"
+DEFAULT_VPN_URL="https://vpngate.frankfurt-university.de/pub-all"
+
+WATCHDOG_PID_FILE="/var/run/uni-vpn-watchdog.pid"
+OC_PID_FILE="/var/run/uni-vpn-openconnect.pid"
+LOG_FILE="/var/log/uni-vpn.log"
+MAX_QUICK_FAILS=2
+
+if [ "$(id -u)" -ne 0 ]; then
+  exec sudo "$SELF" "$@"
+fi
+
+find_openconnect() {
+  for p in /opt/homebrew/bin/openconnect /usr/local/bin/openconnect; do
+    if [ -x "$p" ]; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_vpnc_script() {
+  for p in \
+    /opt/homebrew/etc/vpnc/vpnc-script \
+    /usr/local/etc/vpnc/vpnc-script \
+    /etc/vpnc/vpnc-script; do
+    if [ -x "$p" ]; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+read_first_line() {
+  local f="$1"
+  [ -r "$f" ] || return 1
+  head -n 1 "$f" | tr -d '\r\n'
+}
+
+log() {
+  printf '%s [uni-vpn] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
+}
+
+pid_alive() {
+  local pf="$1"
+  [ -f "$pf" ] || return 1
+  local pid
+  pid="$(cat "$pf" 2>/dev/null || true)"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+get_vpn_ip() {
+  ifconfig 2>/dev/null | awk '
+    /^[^[:space:]]/ { iface="" }
+    /^utun[0-9]+:/ { iface=$1; sub(":", "", iface) }
+    /inet 10\./ && iface != "" { print iface " " $2; exit }
+  '
+}
+
+stop_oc() {
+  if pid_alive "$OC_PID_FILE"; then
+    local ocpid
+    ocpid="$(cat "$OC_PID_FILE")"
+    kill -INT "$ocpid" 2>/dev/null || true
+    local i=0
+    while [ "$i" -lt 25 ] && kill -0 "$ocpid" 2>/dev/null; do
+      sleep 0.2
+      i=$((i + 1))
+    done
+    if kill -0 "$ocpid" 2>/dev/null; then
+      kill -TERM "$ocpid" 2>/dev/null || true
+      sleep 1
+    fi
+    if kill -0 "$ocpid" 2>/dev/null; then
+      kill -KILL "$ocpid" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$OC_PID_FILE"
+}
+
+cmd_watchdog() {
+  echo $$ > "$WATCHDOG_PID_FILE"
+  local stopping=0
+  local fail_count=0
+  local oc_pid=""
+  local sleep_pid=""
+
+  handle_stop() {
+    stopping=1
+    log "Stop signal received; disconnecting cleanly..."
+    if [ -n "$sleep_pid" ] && kill -0 "$sleep_pid" 2>/dev/null; then
+      kill "$sleep_pid" 2>/dev/null || true
+    fi
+    if [ -n "$oc_pid" ] && kill -0 "$oc_pid" 2>/dev/null; then
+      kill -INT "$oc_pid" 2>/dev/null || true
+      local i=0
+      while [ "$i" -lt 25 ] && kill -0 "$oc_pid" 2>/dev/null; do
+        sleep 0.2
+        i=$((i + 1))
+      done
+      if kill -0 "$oc_pid" 2>/dev/null; then
+        kill -TERM "$oc_pid" 2>/dev/null || true
+      fi
+    fi
+    stop_oc
+    rm -f "$WATCHDOG_PID_FILE"
+    log "Stopped."
+    exit 0
+  }
+
+  trap handle_stop TERM INT
+
+  local oc_bin vpnc_script vpn_user vpn_url
+  oc_bin="$(find_openconnect || true)"
+  vpnc_script="$(find_vpnc_script || true)"
+
+  if [ -z "$oc_bin" ] || [ -z "$vpnc_script" ]; then
+    log "ERROR: openconnect oder vpnc-script nicht gefunden (brew install openconnect)."
+    rm -f "$WATCHDOG_PID_FILE" "$OC_PID_FILE"
+    exit 1
+  fi
+
+  while [ "$stopping" -eq 0 ]; do
+    if [ -f "$LOG_FILE" ]; then
+      local size
+      size="$(stat -f%z "$LOG_FILE" 2>/dev/null || echo 0)"
+      if [ "$size" -gt 2097152 ]; then
+        tail -n 200 "$LOG_FILE" > "${LOG_FILE}.tmp" 2>/dev/null && mv "${LOG_FILE}.tmp" "$LOG_FILE"
+      fi
+    fi
+
+    vpn_user="$(read_first_line "$USER_FILE" || true)"
+    vpn_url="$(read_first_line "$URL_FILE" || true)"
+    [ -z "$vpn_url" ] && vpn_url="$DEFAULT_VPN_URL"
+
+    if [ -z "$vpn_user" ] || [ ! -r "$PASS_FILE" ]; then
+      log "ERROR: Zugangsdaten fehlen ($USER_FILE / $PASS_FILE)."
+      rm -f "$WATCHDOG_PID_FILE" "$OC_PID_FILE"
+      exit 1
+    fi
+
+    local start_ts
+    start_ts="$(date +%s)"
+    log "Connecting to $vpn_url as $vpn_user..."
+
+    "$oc_bin" \
+      --protocol=fortinet \
+      --user="$vpn_user" \
+      --passwd-on-stdin \
+      --non-inter \
+      --reconnect-timeout=15 \
+      --script="$vpnc_script" \
+      "$vpn_url" < "$PASS_FILE" >> "$LOG_FILE" 2>&1 &
+    oc_pid=$!
+    echo "$oc_pid" > "$OC_PID_FILE"
+
+    local rc=0
+    wait "$oc_pid" || rc=$?
+    oc_pid=""
+    rm -f "$OC_PID_FILE"
+
+    if [ "$stopping" -ne 0 ]; then
+      break
+    fi
+
+    local elapsed=$(( $(date +%s) - start_ts ))
+    if [ "$elapsed" -ge 30 ]; then
+      fail_count=0
+      log "Tunnel disconnected after ${elapsed}s (exit $rc). Reconnecting in 3s..."
+      sleep 3 &
+      sleep_pid=$!
+      wait "$sleep_pid" 2>/dev/null || true
+      sleep_pid=""
+    else
+      fail_count=$((fail_count + 1))
+      log "Connection failed quickly after ${elapsed}s (exit $rc, attempt $fail_count/$MAX_QUICK_FAILS)."
+      if [ "$fail_count" -ge "$MAX_QUICK_FAILS" ]; then
+        log "Stopping auto-reconnect to prevent account lockout. Check credentials or network."
+        rm -f "$WATCHDOG_PID_FILE" "$OC_PID_FILE"
+        exit 1
+      fi
+      sleep 5 &
+      sleep_pid=$!
+      wait "$sleep_pid" 2>/dev/null || true
+      sleep_pid=""
+    fi
+  done
+
+  rm -f "$WATCHDOG_PID_FILE" "$OC_PID_FILE"
+}
+
+cmd_up() {
+  local oc_bin vpnc_script vpn_user
+  oc_bin="$(find_openconnect || true)"
+  vpnc_script="$(find_vpnc_script || true)"
+  vpn_user="$(read_first_line "$USER_FILE" || true)"
+
+  if [ -z "$oc_bin" ]; then
+    echo "Fehler: openconnect nicht gefunden. Bitte installieren: brew install openconnect" >&2
+    exit 1
+  fi
+  if [ -z "$vpnc_script" ]; then
+    echo "Fehler: vpnc-script nicht gefunden. Bitte pruefen: brew reinstall openconnect" >&2
+    exit 1
+  fi
+  if [ -z "$vpn_user" ] || [ ! -r "$PASS_FILE" ]; then
+    echo "Fehler: Zugangsdaten nicht eingerichtet. Bitte Uni-VPN.app oeffnen und einloggen." >&2
+    exit 1
+  fi
+
+  if pid_alive "$WATCHDOG_PID_FILE" && pid_alive "$OC_PID_FILE"; then
+    local info
+    info="$(get_vpn_ip)"
+    echo "Uni-VPN laeuft bereits (${info:-verbindet...})."
+    exit 0
+  fi
+
+  local vpn_url vpn_host
+  vpn_url="$(read_first_line "$URL_FILE" || true)"
+  [ -z "$vpn_url" ] && vpn_url="$DEFAULT_VPN_URL"
+  vpn_host="$(printf '%s' "$vpn_url" | sed -E 's#^https?://([^/:]+).*#\1#')"
+
+  if [ -n "$vpn_host" ] && pgrep -f "openconnect.*${vpn_host}" >/dev/null 2>&1; then
+    echo "Es laeuft bereits ein anderer openconnect-Prozess fuer ${vpn_host}. Bitte erst beenden." >&2
+    exit 1
+  fi
+
+  rm -f "$WATCHDOG_PID_FILE" "$OC_PID_FILE"
+  touch "$LOG_FILE"
+  chmod 640 "$LOG_FILE"
+
+  local log_lines_before
+  log_lines_before="$(wc -l < "$LOG_FILE" | tr -d ' ')"
+
+  nohup "$SELF" _watchdog </dev/null >>"$LOG_FILE" 2>&1 &
+
+  local i=0
+  while [ "$i" -lt 40 ]; do
+    sleep 0.5
+    i=$((i + 1))
+
+    if ! pid_alive "$WATCHDOG_PID_FILE" && [ "$i" -gt 2 ]; then
+      echo "Uni-VPN konnte nicht gestartet werden. Letzte Logzeilen:" >&2
+      tail -n +$((log_lines_before + 1)) "$LOG_FILE" | grep -vE 'Unexpected pre-PPP packet header|GFtype\.heartbe|61 74 00' | tail -n 20 >&2
+      exit 1
+    fi
+
+    if tail -n +$((log_lines_before + 1)) "$LOG_FILE" | grep -qE 'Configured as |Connected as '; then
+      local info
+      info="$(get_vpn_ip)"
+      echo "Uni-VPN verbunden (${info:-utun aktiv}, Auto-Reconnect aktiv)."
+      exit 0
+    fi
+  done
+
+  echo "Timeout beim Verbindungsaufbau. Aktueller Log-Auszug:" >&2
+  tail -n +$((log_lines_before + 1)) "$LOG_FILE" | grep -vE 'Unexpected pre-PPP packet header|GFtype\.heartbe|61 74 00' | tail -n 20 >&2
+  exit 1
+}
+
+cmd_down() {
+  local stopped=0
+  if pid_alive "$WATCHDOG_PID_FILE"; then
+    local wpid
+    wpid="$(cat "$WATCHDOG_PID_FILE")"
+    kill -TERM "$wpid" 2>/dev/null || true
+    local i=0
+    while [ "$i" -lt 30 ] && kill -0 "$wpid" 2>/dev/null; do
+      sleep 0.2
+      i=$((i + 1))
+    done
+    if kill -0 "$wpid" 2>/dev/null; then
+      kill -KILL "$wpid" 2>/dev/null || true
+    fi
+    rm -f "$WATCHDOG_PID_FILE"
+    stopped=1
+  fi
+
+  if pid_alive "$OC_PID_FILE"; then
+    stop_oc
+    stopped=1
+  fi
+
+  rm -f "$WATCHDOG_PID_FILE" "$OC_PID_FILE"
+
+  if [ "$stopped" -eq 1 ]; then
+    echo "Uni-VPN getrennt."
+  else
+    echo "Uni-VPN war nicht aktiv."
+  fi
+}
+
+cmd_status() {
+  local w_ok=0 oc_ok=0
+  pid_alive "$WATCHDOG_PID_FILE" && w_ok=1
+  pid_alive "$OC_PID_FILE" && oc_ok=1
+  local info
+  info="$(get_vpn_ip)"
+
+  if [ "$oc_ok" -eq 1 ]; then
+    local ocpid elapsed
+    ocpid="$(cat "$OC_PID_FILE")"
+    elapsed="$(ps -o etime= -p "$ocpid" 2>/dev/null | tr -d ' ')"
+    echo "Status:   VERBUNDEN"
+    echo "Tunnel:   ${info:-unbekannt}"
+    echo "Laufzeit: ${elapsed:-unbekannt} (openconnect PID $ocpid)"
+    echo "Watchdog: $([ "$w_ok" -eq 1 ] && echo "aktiv (Auto-Reconnect)" || echo "aus")"
+    exit 0
+  elif [ "$w_ok" -eq 1 ]; then
+    echo "Status:   VERBINDET / RECONNECT LAEUFT"
+    echo "Watchdog: aktiv (PID $(cat "$WATCHDOG_PID_FILE"))"
+    exit 1
+  else
+    echo "Status:   GETRENNT"
+    exit 1
+  fi
+}
+
+cmd_logs() {
+  if [ ! -f "$LOG_FILE" ]; then
+    echo "Noch keine Logs vorhanden."
+    exit 0
+  fi
+  if [ "${1:-}" = "raw" ]; then
+    tail -n 60 "$LOG_FILE"
+  else
+    grep -vE 'Unexpected pre-PPP packet header|GFtype\.heartbe|61 74 00' "$LOG_FILE" | tail -n 40
+  fi
+}
+
+case "${1:-status}" in
+  up|start)
+    cmd_up
+    ;;
+  down|stop)
+    cmd_down
+    ;;
+  restart|reconnect)
+    cmd_down
+    cmd_up
+    ;;
+  status)
+    cmd_status
+    ;;
+  logs|log)
+    cmd_logs "${2:-}"
+    ;;
+  _watchdog)
+    cmd_watchdog
+    ;;
+  *)
+    echo "Verwendung: uni-vpn {up|down|restart|status|logs [raw]}" >&2
+    exit 2
+    ;;
+esac
